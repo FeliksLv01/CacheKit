@@ -12,13 +12,20 @@ struct SQLiteConfiguration {
         case timeout(TimeInterval)
     }
 
-    var journalMode: JournalMode = .delete
+    var journalMode: JournalMode? = .delete
     var busyMode: BusyMode = .immediateError
     var maximumReaderCount = 5
     fileprivate var preparations: [(SQLiteDatabase) throws -> Void] = []
 
     mutating func prepareDatabase(_ preparation: @escaping (SQLiteDatabase) throws -> Void) {
         preparations.append(preparation)
+    }
+
+    func readerConfiguration() -> SQLiteConfiguration {
+        var configuration = self
+        configuration.journalMode = nil
+        configuration.preparations = []
+        return configuration
     }
 }
 
@@ -46,7 +53,9 @@ final class SQLiteDatabase {
             case .timeout(let duration):
                 sqlite3_busy_timeout(connection, Int32(max(0, duration * 1_000)))
             }
-            try execute(sql: "PRAGMA journal_mode = \(configuration.journalMode.rawValue)")
+            if let journalMode = configuration.journalMode {
+                try execute(sql: "PRAGMA journal_mode = \(journalMode.rawValue)")
+            }
             for preparation in configuration.preparations {
                 try preparation(self)
             }

@@ -2,6 +2,19 @@ import XCTest
 @testable import CacheKit
 
 final class SQLiteTests: XCTestCase {
+    func testPoolDoesNotOpenDatabaseUntilFirstOperation() throws {
+        let directoryURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directoryURL) }
+        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        let databaseURL = directoryURL.appendingPathComponent("test.sqlite")
+
+        let pool = try SQLiteDatabasePool(path: databaseURL.path)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: databaseURL.path))
+        withExtendedLifetime(pool) {}
+    }
+
     func testTransactionRollsBackAfterError() throws {
         let fixture = try SQLiteFixture()
         try fixture.queue.write { database in
@@ -100,6 +113,53 @@ final class SQLiteTests: XCTestCase {
             try XCTUnwrap(SQLiteRow.fetchOne(database, sql: "SELECT value FROM item")?["value"])
         }
         XCTAssertEqual(current, 2)
+    }
+
+    func testPoolSupportsConcurrentReads() throws {
+        let directoryURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directoryURL) }
+        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        var configuration = SQLiteConfiguration()
+        configuration.journalMode = .wal
+        configuration.maximumReaderCount = 3
+        let pool = try SQLiteDatabasePool(
+            path: directoryURL.appendingPathComponent("test.sqlite").path,
+            configuration: configuration
+        )
+        try pool.write { database in
+            try database.execute(sql: "CREATE TABLE item(value INTEGER NOT NULL)")
+            try database.execute(sql: "INSERT INTO item(value) VALUES (1)")
+        }
+
+        let failureCount = LockedSQLiteCounter()
+        DispatchQueue.concurrentPerform(iterations: 100) { _ in
+            do {
+                let value: Int = try pool.read { database in
+                    try XCTUnwrap(SQLiteRow.fetchOne(database, sql: "SELECT value FROM item")?["value"])
+                }
+                if value != 1 {
+                    failureCount.increment()
+                }
+            } catch {
+                failureCount.increment()
+            }
+        }
+
+        XCTAssertEqual(failureCount.value, 0)
+    }
+}
+
+private final class LockedSQLiteCounter: @unchecked Sendable {
+    private let lock = UnfairLock()
+    private var count = 0
+
+    var value: Int {
+        lock.withLock { count }
+    }
+
+    func increment() {
+        lock.withLock { count += 1 }
     }
 }
 

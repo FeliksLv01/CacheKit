@@ -16,9 +16,24 @@ struct SQLiteMigrator {
         migrations.append(Migration(identifier: identifier, migrate: migrate))
     }
 
-    func migrate(_ writer: SQLiteWriter) throws {
-        for migration in migrations {
-            try writer.write { database in
+    func migrate<Storage: SQLiteReader & SQLiteWriter>(_ storage: Storage) throws {
+        let appliedIdentifiers = try storage.read { database -> Set<String> in
+            let tableExists = try SQLiteRow.fetchOne(
+                database,
+                sql: "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'grdb_migrations'"
+            ) != nil
+            guard tableExists else { return [] }
+            return Set(try SQLiteRow.fetchAll(
+                database,
+                sql: "SELECT identifier FROM grdb_migrations"
+            ).map { row in
+                let identifier: String = row["identifier"]
+                return identifier
+            })
+        }
+
+        for migration in migrations where !appliedIdentifiers.contains(migration.identifier) {
+            try storage.write { database in
                 try database.execute(sql: """
                     CREATE TABLE IF NOT EXISTS grdb_migrations (
                         identifier TEXT NOT NULL PRIMARY KEY

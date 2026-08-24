@@ -1,41 +1,43 @@
 import Foundation
 
+protocol SQLiteReader {
+    func read<Result>(_ body: (SQLiteDatabase) throws -> Result) throws -> Result
+}
+
 protocol SQLiteWriter {
     func write<Result>(_ body: (SQLiteDatabase) throws -> Result) throws -> Result
 }
 
-final class SQLiteDatabasePool: SQLiteWriter, @unchecked Sendable {
+final class SQLiteDatabasePool: SQLiteReader, SQLiteWriter, @unchecked Sendable {
     private struct Reader {
         let queue: DispatchQueue
         let database: SQLiteDatabase
     }
 
     private let writerQueue: DispatchQueue
-    private let writerDatabase: SQLiteDatabase
-    private let readers: [Reader]
+    private let path: String
+    private let writerConfiguration: SQLiteConfiguration
+    private let readerConfiguration: SQLiteConfiguration
+    private let maximumReaderCount: Int
+    private var writerDatabase: SQLiteDatabase?
     private let readerLock = UnfairLock()
+    private var readers: [Reader] = []
+    private var readerUseCounts: [Int] = []
     private var nextReaderIndex = 0
 
     init(path: String, configuration: SQLiteConfiguration = SQLiteConfiguration()) throws {
+        self.path = path
+        writerConfiguration = configuration
+        readerConfiguration = configuration.readerConfiguration()
+        maximumReaderCount = max(1, configuration.maximumReaderCount)
         writerQueue = DispatchQueue(label: "com.cachekit.sqlite.writer")
-        writerDatabase = try SQLiteDatabase(path: path, configuration: configuration)
-        var readers: [Reader] = []
-        readers.reserveCapacity(max(1, configuration.maximumReaderCount))
-        for index in 0 ..< max(1, configuration.maximumReaderCount) {
-            readers.append(Reader(
-                queue: DispatchQueue(label: "com.cachekit.sqlite.reader.\(index)"),
-                database: try SQLiteDatabase(path: path, configuration: configuration)
-            ))
-        }
-        self.readers = readers
+        readers.reserveCapacity(maximumReaderCount)
+        readerUseCounts.reserveCapacity(maximumReaderCount)
     }
 
     func read<Result>(_ body: (SQLiteDatabase) throws -> Result) throws -> Result {
-        let reader = readerLock.withLock {
-            let reader = readers[nextReaderIndex]
-            nextReaderIndex = (nextReaderIndex + 1) % readers.count
-            return reader
-        }
+        let (index, reader) = try checkoutReader()
+        defer { releaseReader(at: index) }
         return try reader.queue.sync {
             try reader.database.readTransaction(body)
         }
@@ -43,18 +45,54 @@ final class SQLiteDatabasePool: SQLiteWriter, @unchecked Sendable {
 
     func write<Result>(_ body: (SQLiteDatabase) throws -> Result) throws -> Result {
         try writerQueue.sync {
-            try writerDatabase.transaction(body)
+            try databaseForWriting().transaction(body)
         }
     }
 
     func writeWithoutTransaction<Result>(_ body: (SQLiteDatabase) throws -> Result) throws -> Result {
         try writerQueue.sync {
-            try body(writerDatabase)
+            try body(databaseForWriting())
+        }
+    }
+
+    private func databaseForWriting() throws -> SQLiteDatabase {
+        if let writerDatabase {
+            return writerDatabase
+        }
+        let database = try SQLiteDatabase(path: path, configuration: writerConfiguration)
+        writerDatabase = database
+        return database
+    }
+
+    private func checkoutReader() throws -> (Int, Reader) {
+        try readerLock.withLock {
+            let index: Int
+            if let availableIndex = readerUseCounts.firstIndex(of: 0) {
+                index = availableIndex
+            } else if readers.count < maximumReaderCount {
+                index = readers.count
+                readers.append(Reader(
+                    queue: DispatchQueue(label: "com.cachekit.sqlite.reader.\(index)"),
+                    database: try SQLiteDatabase(path: path, configuration: readerConfiguration)
+                ))
+                readerUseCounts.append(0)
+            } else {
+                index = nextReaderIndex
+                nextReaderIndex = (nextReaderIndex + 1) % readers.count
+            }
+            readerUseCounts[index] += 1
+            return (index, readers[index])
+        }
+    }
+
+    private func releaseReader(at index: Int) {
+        readerLock.withLock {
+            readerUseCounts[index] -= 1
         }
     }
 }
 
-final class SQLiteDatabaseQueue: SQLiteWriter {
+final class SQLiteDatabaseQueue: SQLiteReader, SQLiteWriter {
     private let queue = DispatchQueue(label: "com.cachekit.sqlite.queue")
     private let database: SQLiteDatabase
 
