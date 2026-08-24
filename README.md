@@ -1,7 +1,12 @@
 # CacheKit
 
-CacheKit is a high-performance cache library for iOS. It provides memory, disk,
-hybrid, and content-addressed file caches with synchronous and Swift Concurrency APIs.
+CacheKit is a Swift 6-native cache library for iOS. It provides memory, disk, hybrid,
+and content-addressed file caches with synchronous and Swift Concurrency APIs.
+
+The core cache deliberately uses a proven architecture: an in-memory LRU backed by
+SQLite metadata and external files for large values. CacheKit does not introduce a new
+cache algorithm. Its focus is a type-safe Swift API, explicit codecs, predictable
+concurrency, transactional batch operations, and a dedicated file cache.
 
 ## Requirements
 
@@ -80,6 +85,8 @@ be protected from eviction with `acquireLease` and `releaseLease`.
 
 ## Design
 
+- `Cache<Value>` is a modern Swift implementation of the established memory-LRU plus
+  SQLite-backed disk-cache design used by mature iOS cache libraries.
 - Memory LRU uses `os_unfair_lock`, a Swift dictionary, and a doubly linked list.
 - Disk metadata uses SQLite WAL through CacheKit's focused internal SQLite layer.
 - Disk values support size, count, and expiration limits.
@@ -87,7 +94,8 @@ be protected from eviction with `acquireLease` and `releaseLease`.
 - Batch reads use a consistent snapshot; batch writes and removals use one transaction.
 - Concurrent loads for the same key are coalesced into a single operation.
 - Multiple cache instances for the same directory coordinate file lifecycle safely.
-- File cache storage is flat, content-addressed, aliasable, and lease-aware.
+- `FileCache` adds flat content-addressed storage, SHA-256 deduplication, aliases, and
+  leases that protect files from eviction while they are in use.
 
 ## Example and benchmarks
 
