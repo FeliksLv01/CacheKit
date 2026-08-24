@@ -115,7 +115,7 @@ public final class MemoryStorage<Value: Sendable>: @unchecked Sendable {
     }
 
     public func removeAll() {
-        let removedHead = lock.withLock {
+        var node = lock.withLock {
             let removedHead = head
             nodes.removeAll(keepingCapacity: true)
             head = nil
@@ -123,7 +123,11 @@ public final class MemoryStorage<Value: Sendable>: @unchecked Sendable {
             totalCost = 0
             return removedHead
         }
-        withExtendedLifetime(removedHead) {}
+        while let current = node {
+            node = current.next
+            current.previous = nil
+            current.next = nil
+        }
     }
 
     public var count: Int {

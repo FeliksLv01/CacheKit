@@ -30,8 +30,15 @@ struct SQLiteConfiguration {
 }
 
 final class SQLiteDatabase {
-    let pointer: OpaquePointer
+    private var sqliteConnection: OpaquePointer?
     private var statementCache: [String: SQLiteStatement] = [:]
+
+    var pointer: OpaquePointer {
+        guard let sqliteConnection else {
+            preconditionFailure("Database connection is closed")
+        }
+        return sqliteConnection
+    }
 
     init(path: String, configuration: SQLiteConfiguration) throws {
         var connection: OpaquePointer?
@@ -44,7 +51,7 @@ final class SQLiteDatabase {
             }
             throw SQLiteError(code: result, message: message, sql: nil)
         }
-        pointer = connection
+        sqliteConnection = connection
 
         do {
             switch configuration.busyMode {
@@ -60,13 +67,20 @@ final class SQLiteDatabase {
                 try preparation(self)
             }
         } catch {
+            close()
             throw error
         }
     }
 
     deinit {
+        close()
+    }
+
+    private func close() {
+        guard let sqliteConnection else { return }
         statementCache.removeAll()
-        sqlite3_close(pointer)
+        sqlite3_close_v2(sqliteConnection)
+        self.sqliteConnection = nil
     }
 
     func execute(sql: String, arguments: SQLiteStatementArguments = []) throws {

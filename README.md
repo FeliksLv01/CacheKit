@@ -22,7 +22,7 @@ Add the package URL in Xcode, or add it to `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/FeliksLv01/CacheKit.git", from: "0.1.1")
+    .package(url: "https://github.com/FeliksLv01/CacheKit.git", from: "0.1.2")
 ]
 ```
 
@@ -33,7 +33,7 @@ Then add `CacheKit` to the target dependencies.
 ```ruby
 pod 'CacheKit',
     git: 'https://github.com/FeliksLv01/CacheKit.git',
-    tag: '0.1.1'
+    tag: '0.1.2'
 ```
 
 The runtime library has no third-party dependencies. It links the system SQLite library.

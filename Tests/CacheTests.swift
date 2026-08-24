@@ -195,6 +195,97 @@ final class CacheTests: XCTestCase {
         XCTAssertLessThanOrEqual(cache.count, 512)
     }
 
+    func testMemoryStorageRemoveAllBreaksLongLinkedListIteratively() {
+        let completion = expectation(description: "remove all")
+        DispatchQueue.global(qos: .utility).async {
+            let cache = MemoryStorage<Int>(countLimit: 0, costLimit: 0)
+            for index in 0 ..< 100_000 {
+                cache.setValue(index, forKey: "key-\(index)")
+            }
+
+            cache.removeAll()
+
+            XCTAssertEqual(cache.count, 0)
+            completion.fulfill()
+        }
+        wait(for: [completion], timeout: 10)
+    }
+
+    func testConcurrentHybridWritesKeepMemoryAndDiskConsistent() throws {
+        let fixture = try Fixture(mode: .hybrid)
+        let failureCount = LockedCounter()
+        let cache = fixture.cache
+
+        DispatchQueue.concurrentPerform(iterations: 1_000) { index in
+            do {
+                try cache.setValue(Data("value-\(index)".utf8), forKey: "key")
+            } catch {
+                failureCount.increment()
+            }
+        }
+
+        let memoryValue = try cache.value(forKey: "key")
+        let diskValue = try fixture.makeCache().value(forKey: "key")
+        XCTAssertEqual(failureCount.value, 0)
+        XCTAssertEqual(memoryValue, diskValue)
+    }
+
+    func testWriteDoesNotBlockMemoryReadForAnotherKey() throws {
+        let encodingStarted = expectation(description: "encoding started")
+        let writeFinished = expectation(description: "write finished")
+        let readFinished = expectation(description: "read finished")
+        let resumeEncoding = DispatchSemaphore(value: 0)
+        let blockedValue = Data("blocked".utf8)
+        let codec = CacheCodec<Data>(
+            encode: { value in
+                if value == blockedValue {
+                    encodingStarted.fulfill()
+                    resumeEncoding.wait()
+                }
+                return value
+            },
+            decode: { $0 }
+        )
+        let fixture = try Fixture(mode: .hybrid, codec: codec)
+        let cache = fixture.cache
+        let keyOperationLock = StripedReadWriteLock()
+        let writeKey = "write"
+        let readKey = (0...).lazy.map { "read-\($0)" }.first {
+            keyOperationLock.lockIndex(forKey: $0) != keyOperationLock.lockIndex(forKey: writeKey)
+        }
+        let unwrappedReadKey = try XCTUnwrap(readKey)
+        let expectedValue = Data("cached".utf8)
+        try cache.setValue(expectedValue, forKey: unwrappedReadKey)
+
+        DispatchQueue.global().async {
+            try? cache.setValue(blockedValue, forKey: writeKey)
+            writeFinished.fulfill()
+        }
+        wait(for: [encodingStarted], timeout: 2)
+
+        DispatchQueue.global().async {
+            XCTAssertEqual(try? cache.value(forKey: unwrappedReadKey), expectedValue)
+            readFinished.fulfill()
+        }
+        wait(for: [readFinished], timeout: 2)
+        resumeEncoding.signal()
+        wait(for: [writeFinished], timeout: 2)
+    }
+
+    func testDiskInitializationFailureAfterTimerCreationThrowsWithoutCrashing() throws {
+        let rootURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: rootURL) }
+        let directoryURL = rootURL.appendingPathComponent("storage/cache/cache.sqlite", isDirectory: true)
+        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        let configuration = CacheConfiguration(
+            name: "cache",
+            directoryURL: rootURL.appendingPathComponent("storage"),
+            storageMode: .disk
+        )
+
+        XCTAssertThrowsError(try Cache<Data>(configuration: configuration, codec: .data))
+    }
+
     func testAsyncDiskStorageSupportsConcurrentAccess() async throws {
         let fixture = try Fixture(mode: .disk)
         let asyncCache = fixture.cache.async

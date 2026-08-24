@@ -15,6 +15,26 @@ final class SQLiteTests: XCTestCase {
         withExtendedLifetime(pool) {}
     }
 
+    func testPreparationFailureClosesConnectionAndReleasesExclusiveLock() throws {
+        let directoryURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directoryURL) }
+        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        let databaseURL = directoryURL.appendingPathComponent("test.sqlite")
+        var failingConfiguration = SQLiteConfiguration()
+        failingConfiguration.prepareDatabase { database in
+            try database.execute(sql: "SELECT ?", arguments: [1])
+            try database.execute(sql: "PRAGMA locking_mode = EXCLUSIVE")
+            try database.execute(sql: "BEGIN EXCLUSIVE")
+            throw TestError.expected
+        }
+
+        XCTAssertThrowsError(try SQLiteDatabase(path: databaseURL.path, configuration: failingConfiguration))
+
+        let database = try SQLiteDatabase(path: databaseURL.path, configuration: SQLiteConfiguration())
+        XCTAssertNoThrow(try database.execute(sql: "CREATE TABLE item(value INTEGER NOT NULL)"))
+    }
+
     func testTransactionRollsBackAfterError() throws {
         let fixture = try SQLiteFixture()
         try fixture.queue.write { database in

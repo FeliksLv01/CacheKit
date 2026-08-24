@@ -8,6 +8,7 @@ public final class Cache<Value: Sendable>: @unchecked Sendable {
     private let memoryStorage: MemoryStorage<Value>?
     private let diskStorage: DiskStorage?
     private let now: @Sendable () -> Date
+    private let keyOperationLock = StripedReadWriteLock()
 
     public init(
         configuration: CacheConfiguration,
@@ -42,49 +43,53 @@ public final class Cache<Value: Sendable>: @unchecked Sendable {
     }
 
     public func value(forKey key: String) throws -> Value? {
-        if let value = memoryStorage?.value(forKey: key) {
-            return value
-        }
-        guard let storedValue = try diskStorage?.value(forKey: key, now: now()) else {
-            return nil
-        }
-        let value = try codec.decode(storedValue.data)
-        memoryStorage?.setValue(
-            value,
-            forKey: key,
-            cost: storedValue.data.count,
-            expirationDate: storedValue.expirationDate
-        )
-        return value
-    }
-
-    public func values(forKeys keys: [String]) throws -> [String: Value] {
-        let uniqueKeys = Array(Set(keys))
-        guard !uniqueKeys.isEmpty else { return [:] }
-        var values: [String: Value] = [:]
-        values.reserveCapacity(uniqueKeys.count)
-        var diskKeys: [String] = []
-        diskKeys.reserveCapacity(uniqueKeys.count)
-        for key in uniqueKeys {
+        try keyOperationLock.withReadLock(forKey: key) {
             if let value = memoryStorage?.value(forKey: key) {
-                values[key] = value
-            } else {
-                diskKeys.append(key)
+                return value
             }
-        }
-        guard let diskStorage, !diskKeys.isEmpty else { return values }
-        let storedValues = try diskStorage.values(forKeys: diskKeys, now: now())
-        for (key, storedValue) in storedValues {
+            guard let storedValue = try diskStorage?.value(forKey: key, now: now()) else {
+                return nil
+            }
             let value = try codec.decode(storedValue.data)
-            values[key] = value
             memoryStorage?.setValue(
                 value,
                 forKey: key,
                 cost: storedValue.data.count,
                 expirationDate: storedValue.expirationDate
             )
+            return value
         }
-        return values
+    }
+
+    public func values(forKeys keys: [String]) throws -> [String: Value] {
+        let uniqueKeys = Array(Set(keys))
+        guard !uniqueKeys.isEmpty else { return [:] }
+        return try keyOperationLock.withReadLocks(forKeys: uniqueKeys) {
+            var values: [String: Value] = [:]
+            values.reserveCapacity(uniqueKeys.count)
+            var diskKeys: [String] = []
+            diskKeys.reserveCapacity(uniqueKeys.count)
+            for key in uniqueKeys {
+                if let value = memoryStorage?.value(forKey: key) {
+                    values[key] = value
+                } else {
+                    diskKeys.append(key)
+                }
+            }
+            guard let diskStorage, !diskKeys.isEmpty else { return values }
+            let storedValues = try diskStorage.values(forKeys: diskKeys, now: now())
+            for (key, storedValue) in storedValues {
+                let value = try codec.decode(storedValue.data)
+                values[key] = value
+                memoryStorage?.setValue(
+                    value,
+                    forKey: key,
+                    cost: storedValue.data.count,
+                    expirationDate: storedValue.expirationDate
+                )
+            }
+            return values
+        }
     }
 
     public func setValue(
@@ -93,14 +98,16 @@ public final class Cache<Value: Sendable>: @unchecked Sendable {
         cost: Int? = nil,
         expiration: CacheExpiration? = nil
     ) throws {
-        let currentDate = now()
-        let expirationDate = (expiration ?? configuration.defaultExpiration).expirationDate(relativeTo: currentDate)
-        if let diskStorage {
-            let data = try codec.encode(value)
-            try diskStorage.setValue(data, forKey: key, expirationDate: expirationDate, now: currentDate)
-            memoryStorage?.setValue(value, forKey: key, cost: cost ?? data.count, expirationDate: expirationDate)
-        } else {
-            memoryStorage?.setValue(value, forKey: key, cost: cost ?? 0, expirationDate: expirationDate)
+        try keyOperationLock.withWriteLock(forKey: key) {
+            let currentDate = now()
+            let expirationDate = (expiration ?? configuration.defaultExpiration).expirationDate(relativeTo: currentDate)
+            if let diskStorage {
+                let data = try codec.encode(value)
+                try diskStorage.setValue(data, forKey: key, expirationDate: expirationDate, now: currentDate)
+                memoryStorage?.setValue(value, forKey: key, cost: cost ?? data.count, expirationDate: expirationDate)
+            } else {
+                memoryStorage?.setValue(value, forKey: key, cost: cost ?? 0, expirationDate: expirationDate)
+            }
         }
     }
 
@@ -109,55 +116,63 @@ public final class Cache<Value: Sendable>: @unchecked Sendable {
         expiration: CacheExpiration? = nil
     ) throws {
         guard !values.isEmpty else { return }
-        let currentDate = now()
-        let expirationDate = (expiration ?? configuration.defaultExpiration).expirationDate(relativeTo: currentDate)
-        guard let diskStorage else {
-            for (key, value) in values {
-                memoryStorage?.setValue(value, forKey: key, expirationDate: expirationDate)
+        try keyOperationLock.withWriteLocks(forKeys: Array(values.keys)) {
+            let currentDate = now()
+            let expirationDate = (expiration ?? configuration.defaultExpiration).expirationDate(relativeTo: currentDate)
+            guard let diskStorage else {
+                for (key, value) in values {
+                    memoryStorage?.setValue(value, forKey: key, expirationDate: expirationDate)
+                }
+                return
             }
-            return
-        }
 
-        let encodedValues = try values.map { key, value in
-            (key: key, value: value, data: try codec.encode(value))
-        }
-        try diskStorage.setValues(
-            encodedValues.map {
-                DiskStorage.ValueToStore(
-                    key: $0.key,
-                    data: $0.data,
+            let encodedValues = try values.map { key, value in
+                (key: key, value: value, data: try codec.encode(value))
+            }
+            try diskStorage.setValues(
+                encodedValues.map {
+                    DiskStorage.ValueToStore(
+                        key: $0.key,
+                        data: $0.data,
+                        expirationDate: expirationDate
+                    )
+                },
+                now: currentDate
+            )
+            for value in encodedValues {
+                memoryStorage?.setValue(
+                    value.value,
+                    forKey: value.key,
+                    cost: value.data.count,
                     expirationDate: expirationDate
                 )
-            },
-            now: currentDate
-        )
-        for value in encodedValues {
-            memoryStorage?.setValue(
-                value.value,
-                forKey: value.key,
-                cost: value.data.count,
-                expirationDate: expirationDate
-            )
+            }
         }
     }
 
     public func removeValue(forKey key: String) throws {
-        memoryStorage?.removeValue(forKey: key)
-        try diskStorage?.removeValue(forKey: key)
+        try keyOperationLock.withWriteLock(forKey: key) {
+            try diskStorage?.removeValue(forKey: key)
+            memoryStorage?.removeValue(forKey: key)
+        }
     }
 
     public func removeValues(forKeys keys: [String]) throws {
         let uniqueKeys = Array(Set(keys))
         guard !uniqueKeys.isEmpty else { return }
-        for key in uniqueKeys {
-            memoryStorage?.removeValue(forKey: key)
+        try keyOperationLock.withWriteLocks(forKeys: uniqueKeys) {
+            try diskStorage?.removeValues(forKeys: uniqueKeys)
+            for key in uniqueKeys {
+                memoryStorage?.removeValue(forKey: key)
+            }
         }
-        try diskStorage?.removeValues(forKeys: uniqueKeys)
     }
 
     public func removeAll() throws {
-        memoryStorage?.removeAll()
-        try diskStorage?.removeAll()
+        try keyOperationLock.withAllWriteLocks {
+            try diskStorage?.removeAll()
+            memoryStorage?.removeAll()
+        }
     }
 
 }

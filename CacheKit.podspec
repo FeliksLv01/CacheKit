@@ -1,6 +1,6 @@
 Pod::Spec.new do |spec|
   spec.name = 'CacheKit'
-  spec.version = '0.1.1'
+  spec.version = '0.1.2'
   spec.summary = 'A high-performance memory, disk, and file cache for Swift.'
   spec.description = <<-DESC
     CacheKit provides synchronous and async memory, disk, hybrid, and file caches,

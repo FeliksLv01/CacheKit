@@ -91,6 +91,9 @@ final class DiskStorage: @unchecked Sendable {
         var didFinishInitialization = false
         defer {
             if !didFinishInitialization {
+                expirationTimer.setEventHandler {}
+                expirationTimer.resume()
+                expirationTimer.cancel()
                 DiskCoordinatorRegistry.shared.releaseCoordinator(for: directoryURL)
             }
         }
