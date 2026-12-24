@@ -89,6 +89,14 @@ let usage = try await fileCache.async.storageSummary(category: "downloads")
 let cleared = try await fileCache.async.clear(category: "downloads")
 ```
 
+Pass `fileName: "Report.pdf"` instead of `fileExtension:` to either import
+method when another app needs the original name. Named entries are isolated
+by the first nonempty key, content and filename. They have the same size,
+expiration and lease rules as other entries. Supply a single safe filename
+(up to 255 UTF-8 bytes). The name is visible on disk and in the index.
+The entire cache directory is disposable, including named subdirectories.
+Do not use it to store permanent edits or unrelated documents.
+
 Use one dedicated directory per cache. It contains `files.sqlite`, `blobs/` and
 `staging/`. The old flat layout is not migrated. Initialization performs file
 I/O and should run off the main thread. Use stable keys, avoiding signed URLs.

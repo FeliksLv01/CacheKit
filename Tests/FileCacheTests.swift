@@ -2,6 +2,51 @@ import XCTest
 @testable import CacheKit
 
 final class FileCacheTests: XCTestCase {
+    func testNamedFilesKeepTheirNamesAndAreIsolatedAcrossKeys() async throws {
+        let fixture = try Fixture(maximumSize: 100, maximumFileCount: 4)
+        let source = try fixture.makeFile(name: "input", contents: "abc")
+        let name = "Summary #1 会议.pdf"
+        let access = try await fixture.cache.async.importAndAcquire(from: source, keys: ["one"], fileName: name)
+        let other = try await fixture.cache.async.importFile(from: source, keys: ["two"], fileName: name)
+        XCTAssertEqual(access.url.lastPathComponent, name)
+        XCTAssertEqual(other.lastPathComponent, name)
+        XCTAssertNotEqual(access.url, other)
+        try Data("xyz".utf8).write(to: access.url)
+        XCTAssertEqual(try Data(contentsOf: other), Data("abc".utf8))
+        let reopened = try fixture.makeCache()
+        XCTAssertEqual(try reopened.fileURL(forKey: "one"), access.url)
+        XCTAssertEqual(try reopened.storageSummary().totalSize, 6)
+        XCTAssertEqual(try reopened.clear().skippedProtectedCount, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: other.deletingLastPathComponent().path))
+        try await fixture.cache.async.releaseLease(access.leaseID)
+        XCTAssertEqual(try reopened.clear().freedBytes, 3)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: access.url.deletingLastPathComponent().path))
+    }
+
+    func testNamedFileEvictionAndInvalidNames() throws {
+        let fixture = try Fixture(maximumSize: 100, maximumFileCount: 1)
+        let source = try fixture.makeFile(name: "input", contents: "abc")
+        for name in ["", ".", "..", ".hidden", "../outside", "a/\u{301}b", "a\\b", "a:b", "a\u{202e}b", "a\0b", String(repeating: "x", count: 256)] {
+            XCTAssertThrowsError(try fixture.cache.importFile(from: source, keys: ["one"], fileName: name, moveSource: true))
+        }
+        let first = try fixture.cache.importFile(from: source, keys: ["one"], fileName: "one.txt")
+        let next = try fixture.cache.importFile(from: source, keys: ["two"], fileName: "two.txt")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: first.path))
+        XCTAssertEqual(try fixture.cache.fileURL(forKey: "two"), next)
+    }
+
+    func testNamedFileDoesNotFollowReplacedDirectory() throws {
+        let fixture = try Fixture(maximumSize: 100, maximumFileCount: 1)
+        let source = try fixture.makeFile(name: "input", contents: "abc")
+        let target = try fixture.cache.importFile(from: source, keys: ["one"], fileName: "input")
+        let folder = target.deletingLastPathComponent()
+        try FileManager.default.removeItem(at: folder)
+        try FileManager.default.createSymbolicLink(at: folder, withDestinationURL: fixture.rootURL)
+        XCTAssertNil(try fixture.cache.fileURL(forKey: "one"))
+        XCTAssertThrowsError(try fixture.cache.importFile(from: source, keys: ["one"], fileName: "input"))
+        XCTAssertEqual(try Data(contentsOf: source), Data("abc".utf8))
+    }
+
     func testReplacementDoesNotDiscardNewDownloadOrChangeOtherAliases() throws {
         let fixture = try Fixture(maximumSize: 100, maximumFileCount: 10)
         let first = try fixture.makeFile(name: "v1", contents: "one")

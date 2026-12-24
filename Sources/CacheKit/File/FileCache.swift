@@ -42,7 +42,7 @@ public final class FileCache: @unchecked Sendable {
             var retained: Set<String> = []
             var invalid: [String] = []
             for entry in try indexStore.entries() {
-                if entry.fileName == (entry.fileName as NSString).lastPathComponent,
+                if files.isValidPath(entry.fileName, identifier: entry.identifier),
                    files.isUsableFile(url(entry), recordedSize: entry.size) {
                     retained.insert(entry.fileName)
                 } else {
@@ -109,24 +109,30 @@ public final class FileCache: @unchecked Sendable {
 
     @discardableResult
     public func importFile(
-        from sourceURL: URL, keys: [String], fileExtension: String,
+        from sourceURL: URL, keys: [String], fileExtension: String = "", fileName: String? = nil,
         moveSource: Bool = false, category: String? = nil
     ) throws -> URL {
-        try commit(sourceURL, keys: keys, fileExtension: fileExtension, moveSource: moveSource, category: category, result: url)
+        try commit(sourceURL, keys: keys, fileExtension: fileExtension, fileName: fileName,
+                   moveSource: moveSource, category: category, result: url)
     }
 
     /// Import and protect the resulting URL without an eviction window.
     public func importAndAcquire(
-        from sourceURL: URL, keys: [String], fileExtension: String,
+        from sourceURL: URL, keys: [String], fileExtension: String = "", fileName: String? = nil,
         moveSource: Bool = false, category: String? = nil
     ) throws -> FileCacheAccess {
-        try commit(sourceURL, keys: keys, fileExtension: fileExtension, moveSource: moveSource, category: category, result: lease)
+        try commit(sourceURL, keys: keys, fileExtension: fileExtension, fileName: fileName,
+                   moveSource: moveSource, category: category, result: lease)
     }
 
     private func commit<Result>(
-        _ source: URL, keys: [String], fileExtension: String, moveSource: Bool, category: String?,
+        _ source: URL, keys: [String], fileExtension: String, fileName: String?, moveSource: Bool, category: String?,
         result: (FileCacheEntry) -> Result
     ) throws -> Result {
+        let primaryKey = keys.first { !$0.isEmpty }
+        if let fileName, !FileCacheFileStore.isSafeName(fileName) || primaryKey == nil {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
         // Copy and hash a stable snapshot without blocking reads or other imports.
         let temporary = fileStore.temporaryURL()
         let name = temporary.lastPathComponent
@@ -136,19 +142,27 @@ public final class FileCache: @unchecked Sendable {
             queue.sync { _ = coordinator.pendingImports.remove(name) }
         }
         let staged = try fileStore.stage(source, at: temporary, maximumSize: evictionPolicy.configuration.maximumSize)
-        let id = FileCacheFileStore.identifier(for: staged.key)
+        let id: String
         var aliases = Set(keys.filter { !$0.isEmpty })
-        aliases.insert(staged.key)
+        if let fileName, let primaryKey {
+            // External editors must not change unrelated entries with identical contents.
+            let scope = FileCacheFileStore.identifier(for: primaryKey)
+            id = FileCacheFileStore.identifier(for: "named:\(scope):\(staged.key):\(fileName)")
+        } else {
+            id = FileCacheFileStore.identifier(for: staged.key)
+            aliases.insert(staged.key)
+        }
 
         return try queue.sync {
-            // A business key may refer to an earlier version. Only the digest identifies the bytes.
+            // A business key may refer to an earlier version.
             var existing = try indexStore.entry(identifier: id)
             if let old = existing, !fileStore.isUsableFile(url(old), recordedSize: staged.size) {
                 try discard(old)
                 existing = nil
             }
-            let target = existing.map(url) ?? fileStore.destinationURL(identifier: id, fileExtension: fileExtension)
-            let entry = FileCacheEntry(identifier: id, fileName: target.lastPathComponent,
+            let path = existing?.fileName ?? fileStore.relativePath(identifier: id, fileExtension: fileExtension, fileName: fileName)
+            let target = fileStore.fileURL(fileName: path)
+            let entry = FileCacheEntry(identifier: id, fileName: path,
                                        size: staged.size, lastAccessTime: now().timeIntervalSince1970)
             if existing == nil {
                 try fileStore.install(temporary, at: target)
@@ -300,20 +314,22 @@ public final class FileCacheAsync: @unchecked Sendable {
     public func importFile(
         from sourceURL: URL,
         keys: [String],
-        fileExtension: String,
+        fileExtension: String = "", fileName: String? = nil,
         moveSource: Bool = false, category: String? = nil
     ) async throws -> URL {
         try await perform {
-            try $0.importFile(from: sourceURL, keys: keys, fileExtension: fileExtension, moveSource: moveSource, category: category)
+            try $0.importFile(from: sourceURL, keys: keys, fileExtension: fileExtension, fileName: fileName,
+                              moveSource: moveSource, category: category)
         }
     }
 
     public func importAndAcquire(
-        from sourceURL: URL, keys: [String], fileExtension: String,
+        from sourceURL: URL, keys: [String], fileExtension: String = "", fileName: String? = nil,
         moveSource: Bool = false, category: String? = nil
     ) async throws -> FileCacheAccess {
         try await perform {
-            try $0.importAndAcquire(from: sourceURL, keys: keys, fileExtension: fileExtension, moveSource: moveSource, category: category)
+            try $0.importAndAcquire(from: sourceURL, keys: keys, fileExtension: fileExtension, fileName: fileName,
+                              moveSource: moveSource, category: category)
         }
     }
 
