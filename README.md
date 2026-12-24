@@ -1,6 +1,6 @@
 # CacheKit
 
-CacheKit is a Swift 6-native cache library for iOS. It provides memory, disk, hybrid,
+CacheKit is a Swift 6-native cache library for iOS and macOS. It provides memory, disk, hybrid,
 and content-addressed file caches with synchronous and Swift Concurrency APIs.
 
 The core cache deliberately uses a proven architecture: an in-memory LRU backed by
@@ -10,11 +10,15 @@ concurrency, transactional batch operations, and a dedicated file cache.
 
 ## Requirements
 
-- iOS 15.0+
+- iOS 15.0+ or macOS 12.0+
 - Swift 6.0+
 - Xcode 16.0+
 
 ## Installation
+
+The file cache APIs below are on the `fix/file-cache-lru` branch. The published
+0.1.2 release predates these changes. For local development, use
+`.package(path: "../CacheKit")` with this branch checked out.
 
 ### Swift Package Manager
 
@@ -22,7 +26,7 @@ Add the package URL in Xcode, or add it to `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/FeliksLv01/CacheKit.git", from: "0.1.2")
+    .package(url: "https://github.com/FeliksLv01/CacheKit.git", branch: "fix/file-cache-lru")
 ]
 ```
 
@@ -33,7 +37,7 @@ Then add `CacheKit` to the target dependencies.
 ```ruby
 pod 'CacheKit',
     git: 'https://github.com/FeliksLv01/CacheKit.git',
-    tag: '0.1.2'
+    branch: 'fix/file-cache-lru'
 ```
 
 The runtime library has no third-party dependencies. It links the system SQLite library.
@@ -66,22 +70,39 @@ be supplied for other formats.
 ### File cache
 
 ```swift
-let fileCache = try FileCache(
-    configuration: FileCacheConfiguration(directoryURL: root.appendingPathComponent("files"))
-)
+let fileCache = try FileCache(configuration: FileCacheConfiguration(
+    directoryURL: root.appendingPathComponent("files"),
+    maximumSize: 2 * 1024 * 1024 * 1024,
+    maximumFileCount: 5_000,
+    defaultExpiration: .seconds(30 * 86400)
+))
 
-let key = remoteURL.absoluteString
-let downloadedURL = try await download(remoteURL)
-let cachedURL = try await fileCache.async.storeFile(
-    at: downloadedURL,
-    forKey: key
+let key = "document-123"
+let access = try await fileCache.async.importAndAcquire(
+    from: downloadedURL, keys: [key], fileExtension: "pdf",
+    moveSource: true, category: "downloads"
 )
+// Keep the lease until the consumer has finished reading access.url.
+try await fileCache.async.releaseLease(access.leaseID)
 
-let existingURL = try await fileCache.async.fileURL(forKey: key)
+let usage = try await fileCache.async.storageSummary(category: "downloads")
+let cleared = try await fileCache.async.clear(category: "downloads")
 ```
 
-Files can have multiple aliases, are deduplicated by SHA-256 content hashes, and can
-be protected from eviction with `acquireLease` and `releaseLease`.
+Use one dedicated directory per cache. It contains `files.sqlite`, `blobs/` and
+`staging/`. The old flat layout is not migrated. Initialization performs file
+I/O and should run off the main thread. Use stable keys, avoiding signed URLs.
+Lookup tries keys in order. Only imports and explicit `bind` calls assign aliases.
+`contains` checks availability without refreshing access time. `acquire(for:)`
+returns a URL and a lease together. A lease protects the file from both manual
+and automatic removal within the current process.
+
+Opening a cache, importing a file and releasing a lease enforce expiration and
+LRU limits. Schedule `trim()` for idle periods if needed. Expiration defaults to
+`.never`. A seconds-based limit slides on access. A single oversized file is
+rejected before moving the source. Active leases can temporarily exceed limits.
+Clearing one category retains files used by other categories. `removeFile(forKey:)`
+removes the underlying file and all its aliases unless leased.
 
 ## Design
 
@@ -94,7 +115,7 @@ be protected from eviction with `acquireLease` and `releaseLease`.
 - Batch reads use a consistent snapshot; batch writes and removals use one transaction.
 - Concurrent loads for the same key are coalesced into a single operation.
 - Multiple cache instances for the same directory coordinate file lifecycle safely.
-- `FileCache` adds flat content-addressed storage, SHA-256 deduplication, aliases, and
+- `FileCache` adds content-addressed storage, SHA-256 deduplication, aliases, and
   leases that protect files from eviction while they are in use.
 
 ## Example and benchmarks
@@ -148,7 +169,7 @@ devices and workloads before making performance decisions.
 
 ## Development
 
-Run the Swift Package tests for the supported iOS platform with:
+Run `swift test` on macOS. For iOS use the simulator:
 
 ```bash
 xcodebuild test \

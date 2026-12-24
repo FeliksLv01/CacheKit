@@ -1,6 +1,11 @@
 import Foundation
 
 final class DiskCoordinator: @unchecked Sendable {
+    // FileCache instances rooted at the same path share one commit queue and leases.
+    let fileQueue = DispatchQueue(label: "com.cachekit.file", qos: .userInitiated)
+    var fileLeases: [UUID: String] = [:]
+    var pendingImports: Set<String> = []
+
     let mutationLock = UnfairLock()
     var externalFileNames: [String: String] = [:]
     var isExternalFileIndexLoaded = false

@@ -10,12 +10,24 @@ final class FileCacheFileStore {
         self.fileManager = fileManager
     }
 
+    private var blobs: URL { directoryURL.appendingPathComponent("blobs", isDirectory: true) }
+    private var staging: URL { directoryURL.appendingPathComponent("staging", isDirectory: true) }
+
     func prepare() throws {
-        try fileManager.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        for folder in [blobs, staging] {
+            try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+            guard try folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+        }
+    }
+
+    func temporaryURL() -> URL {
+        staging.appendingPathComponent(UUID().uuidString)
     }
 
     func fileURL(fileName: String) -> URL {
-        directoryURL.appendingPathComponent(fileName)
+        blobs.appendingPathComponent(fileName)
     }
 
     func destinationURL(identifier: String, fileExtension: String) -> URL {
@@ -56,42 +68,36 @@ final class FileCacheFileStore {
         return "content-sha256:\(digest)"
     }
 
-    func placeFile(from sourceURL: URL, at targetURL: URL, moveSource: Bool) throws {
-        guard sourceURL.standardizedFileURL != targetURL.standardizedFileURL else { return }
-        if fileManager.fileExists(atPath: targetURL.path) {
-            try fileManager.removeItem(at: targetURL)
-        }
-        if moveSource {
-            try fileManager.moveItem(at: sourceURL, to: targetURL)
-        } else {
-            try fileManager.copyItem(at: sourceURL, to: targetURL)
-        }
+    func stage(_ source: URL, at temporary: URL, maximumSize: Int64) throws -> (key: String, size: Int64) {
+        guard source.isFileURL, isRegularFile(source) else { throw CocoaError(.fileReadNoSuchFile) }
+        guard try fileSize(at: source) <= maximumSize else { throw CocoaError(.fileWriteOutOfSpace) }
+        try fileManager.copyItem(at: source, to: temporary)
+        let size = try fileSize(at: temporary)
+        guard size <= maximumSize else { throw CocoaError(.fileWriteOutOfSpace) }
+        return try (contentIdentifier(at: temporary), size)
     }
 
-    func removeFile(fileName: String) {
-        try? fileManager.removeItem(at: fileURL(fileName: fileName))
+    func install(_ temporary: URL, at destination: URL) throws {
+        try fileManager.moveItem(at: temporary, to: destination)
     }
 
-    func removeFile(at url: URL) {
-        try? fileManager.removeItem(at: url)
-    }
-
-    func removeOrphanedFiles(retaining fileNames: Set<String>) {
-        let retainedFileNames = fileNames.union([
-            "cache.sqlite",
-            "cache.sqlite-shm",
-            "cache.sqlite-wal",
-            "cache.sqlite-journal",
-        ])
-        guard let fileURLs = try? fileManager.contentsOfDirectory(
-            at: directoryURL,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) else {
+    func removeFile(at url: URL) throws {
+        do {
+            guard try url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory != true else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            try fileManager.removeItem(at: url)
+        } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
             return
         }
-        for fileURL in fileURLs where !retainedFileNames.contains(fileURL.lastPathComponent) {
-            try? fileManager.removeItem(at: fileURL)
+    }
+
+    func removeOrphanedFiles(retaining files: Set<String>, imports: Set<String>) throws {
+        for (directory, names) in [(blobs, files), (staging, imports)] {
+            let contents = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey])
+            for url in contents where !names.contains(url.lastPathComponent) && isRegularFile(url) {
+                try removeFile(at: url)
+            }
         }
     }
 

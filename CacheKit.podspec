@@ -12,6 +12,7 @@ Pod::Spec.new do |spec|
   spec.source = { git: 'https://github.com/FeliksLv01/CacheKit.git', tag: spec.version.to_s }
 
   spec.ios.deployment_target = '15.0'
+  spec.osx.deployment_target = '12.0'
   spec.swift_version = '6.0'
   spec.source_files = 'Sources/CacheKit/**/*.swift'
   spec.libraries = 'sqlite3'

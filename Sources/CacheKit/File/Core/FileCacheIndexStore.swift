@@ -1,6 +1,7 @@
 import Foundation
 
 final class FileCacheIndexStore {
+    static let fileName = "files.sqlite"
     private let databaseQueue: SQLiteDatabaseQueue
 
     init(directoryURL: URL) throws {
@@ -9,7 +10,7 @@ final class FileCacheIndexStore {
             try database.execute(sql: "PRAGMA foreign_keys = ON")
         }
         databaseQueue = try SQLiteDatabaseQueue(
-            path: directoryURL.appendingPathComponent("cache.sqlite").path,
+            path: directoryURL.appendingPathComponent(Self.fileName).path,
             configuration: configuration
         )
 
@@ -20,7 +21,8 @@ final class FileCacheIndexStore {
                     identifier TEXT PRIMARY KEY NOT NULL,
                     file_name TEXT NOT NULL UNIQUE,
                     file_size INTEGER NOT NULL,
-                    last_access_at REAL NOT NULL
+                    last_access_at REAL NOT NULL,
+                    access_order INTEGER NOT NULL
                 );
 
                 CREATE TABLE cache_alias (
@@ -28,97 +30,113 @@ final class FileCacheIndexStore {
                     identifier TEXT NOT NULL REFERENCES cache_entry(identifier) ON DELETE CASCADE
                 );
 
-                CREATE INDEX cache_entry_lru ON cache_entry(last_access_at);
+                CREATE INDEX cache_entry_lru ON cache_entry(last_access_at, access_order);
                 CREATE INDEX cache_alias_identifier ON cache_alias(identifier);
+                CREATE INDEX cache_access_order ON cache_entry(access_order);
+                CREATE TABLE file_category (
+                    identifier TEXT NOT NULL REFERENCES cache_entry(identifier) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    PRIMARY KEY (identifier, name)
+                );
                 """)
         }
         try migrator.migrate(databaseQueue)
     }
 
-    func allEntries() throws -> [FileCacheEntry] {
+    func entries(limit: Int = -1, offset: Int = 0) throws -> [FileCacheEntry] {
         try databaseQueue.read { database in
             try SQLiteRow.fetchAll(database, sql: """
                 SELECT identifier, file_name, file_size, last_access_at
-                FROM cache_entry
-                """).map(Self.entry(from:))
+                FROM cache_entry ORDER BY last_access_at, access_order LIMIT ? OFFSET ?
+                """, arguments: [limit, offset]).map(Self.entry(from:))
         }
     }
 
-    func entry(forAny keys: Set<String>) throws -> FileCacheEntry? {
-        guard !keys.isEmpty else { return nil }
-        return try databaseQueue.read { database in
-            try fetchEntry(database: database, keys: keys)
+    func totals() throws -> (size: Int64, count: Int, oldest: TimeInterval)? {
+        try databaseQueue.read { database in
+            guard let row = try SQLiteRow.fetchOne(database, sql: """
+                SELECT SUM(file_size) AS size, COUNT(*) AS count, MIN(last_access_at) AS oldest
+                FROM cache_entry HAVING COUNT(*) > 0
+                """) else { return nil }
+            return (row["size"], row["count"], row["oldest"])
         }
     }
 
-    func upsert(entry: FileCacheEntry, keys: Set<String>) throws {
+    func entry(forKey key: String) throws -> FileCacheEntry? {
+        try databaseQueue.read { database in
+            try SQLiteRow.fetchOne(database, sql: """
+                SELECT e.* FROM cache_alias a JOIN cache_entry e USING(identifier) WHERE a.cache_key = ?
+                """, arguments: [key]).map(Self.entry(from:))
+        }
+    }
+
+    func entry(identifier: String) throws -> FileCacheEntry? {
+        try databaseQueue.read { database in
+            try SQLiteRow.fetchOne(database, sql: "SELECT * FROM cache_entry WHERE identifier = ?",
+                                   arguments: [identifier]).map(Self.entry(from:))
+        }
+    }
+
+    func upsert(entry: FileCacheEntry, keys: Set<String>, category: String?) throws {
         try databaseQueue.write { database in
             try database.execute(
                 sql: """
-                    INSERT INTO cache_entry(identifier, file_name, file_size, last_access_at)
-                    VALUES (?, ?, ?, ?)
+                    INSERT INTO cache_entry(identifier, file_name, file_size, last_access_at, access_order)
+                    VALUES (?, ?, ?, ?, (SELECT COALESCE(MAX(access_order), 0) + 1 FROM cache_entry))
                     ON CONFLICT(identifier) DO UPDATE SET
                         file_name = excluded.file_name,
                         file_size = excluded.file_size,
-                        last_access_at = excluded.last_access_at
+                        last_access_at = excluded.last_access_at,
+                        access_order = excluded.access_order
                     """,
                 arguments: [entry.identifier, entry.fileName, entry.size, entry.lastAccessTime]
             )
             try upsertAliases(keys, identifier: entry.identifier, database: database)
+            if let category, !category.isEmpty {
+                try database.execute(sql: "INSERT OR IGNORE INTO file_category(identifier, name) VALUES (?, ?)",
+                                     arguments: [entry.identifier, category])
+            }
         }
     }
 
     func touch(identifier: String, keys: Set<String>, at timestamp: TimeInterval) throws {
         try databaseQueue.write { database in
             try database.execute(
-                sql: "UPDATE cache_entry SET last_access_at = ? WHERE identifier = ?",
+                sql: """
+                    UPDATE cache_entry SET last_access_at = ?,
+                        access_order = (SELECT MAX(access_order) + 1 FROM cache_entry)
+                    WHERE identifier = ?
+                    """,
                 arguments: [timestamp, identifier]
             )
             try upsertAliases(keys, identifier: identifier, database: database)
         }
     }
 
-    func bind(keys: Set<String>, toAnyExistingKey existingKeys: Set<String>, at timestamp: TimeInterval) throws -> FileCacheEntry? {
-        guard !keys.isEmpty, !existingKeys.isEmpty else { return nil }
-        return try databaseQueue.write { database in
-            guard var entry = try fetchEntry(database: database, keys: existingKeys) else {
-                return nil
+    func categories() throws -> [String: Set<String>] {
+        try databaseQueue.read { database in
+            var result: [String: Set<String>] = [:]
+            for row in try SQLiteRow.fetchAll(database, sql: "SELECT identifier, name FROM file_category") {
+                result[row["identifier"], default: []].insert(row["name"])
             }
-            try database.execute(
-                sql: "UPDATE cache_entry SET last_access_at = ? WHERE identifier = ?",
-                arguments: [timestamp, entry.identifier]
-            )
-            try upsertAliases(keys, identifier: entry.identifier, database: database)
-            entry.lastAccessTime = timestamp
-            return entry
+            return result
         }
     }
 
-    func remove(identifier: String) throws {
+    func detach(_ category: String, from identifier: String) throws {
+        try databaseQueue.write {
+            try $0.execute(sql: "DELETE FROM file_category WHERE identifier = ? AND name = ?",
+                           arguments: [identifier, category])
+        }
+    }
+
+    func remove(identifiers: [String]) throws {
+        guard !identifiers.isEmpty else { return }
         try databaseQueue.write { database in
-            try database.execute(
-                sql: "DELETE FROM cache_entry WHERE identifier = ?",
-                arguments: [identifier]
-            )
+            for id in identifiers {
+                try database.execute(sql: "DELETE FROM cache_entry WHERE identifier = ?", arguments: [id])
+            }
         }
-    }
-
-    private func fetchEntry(database: SQLiteDatabase, keys: Set<String>) throws -> FileCacheEntry? {
-        let placeholders = Array(repeating: "?", count: keys.count).joined(separator: ", ")
-        guard let row = try SQLiteRow.fetchOne(
-            database,
-            sql: """
-                SELECT entry.identifier, entry.file_name, entry.file_size, entry.last_access_at
-                FROM cache_alias AS alias
-                JOIN cache_entry AS entry ON entry.identifier = alias.identifier
-                WHERE alias.cache_key IN (\(placeholders))
-                LIMIT 1
-                """,
-            arguments: SQLiteStatementArguments(Array(keys))
-        ) else {
-            return nil
-        }
-        return Self.entry(from: row)
     }
 
     private func upsertAliases(_ keys: Set<String>, identifier: String, database: SQLiteDatabase) throws {
